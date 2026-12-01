@@ -122,7 +122,7 @@ class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     // Reverse the scaling math
     double lat = pkt.latitude / 1000000.0;
     double lon = pkt.longitude / 1000000.0;
-    uint16_t alt = pkt.altitude;
+    uint32_t alt = pkt.altitude; // Change from uint16_t to uint32_t
     double speed = pkt.speed / 100.0;
     double heading = (pkt.heading * 360.0) / 256.0;
     double velV = pkt.vel_v / 100.0;
@@ -132,17 +132,17 @@ class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     uint8_t mm = (pkt.sec_of_day % 3600) / 60;
     uint8_t ss = pkt.sec_of_day % 60;
 
-    alt = 3.28084 * alt; // convert altitude to feet
-    velV = 196.85 * velV; // convert velV to ft/min
-    velH = 196.85 * velH; // convert velV to ft/min
+    alt = (uint32_t)(3.28084 * alt); // Now safely holds up to 215,009 ft
+    velV = 196.85 * velV;
+    velH = 196.85 * velH;
 
     Serial.printf(
       "RX [%s @ %02u:%02u:%02u] (RSSI: %d dBm) -> "
-      "Lat: %.6f, Lon: %.6f, Alt: %uft, Spd: %.2f, Hdg: %.1f°, VelV: %.2f ft/min, VelH: %.1f ft/min\n",
+      "Lat: %.6f, Lon: %.6f, Alt: %lu ft, Spd: %.2f, Hdg: %.1f°, VelV: %.2f ft/min, VelH: %.1f ft/min\n", // Change %u to %lu for uint32_t
       pkt.callsign,
       hh, mm, ss,
       advertisedDevice.getRSSI(),
-      lat, lon, alt, speed, heading, velV, velH
+      lat, lon, (unsigned long)alt, speed, heading, velV, velH
     );
   }
 };
