@@ -9,7 +9,7 @@ An Arduino sketch for the **ESP32-S3** that passively scans for custom Bluetooth
 * **Passive BLE Scanning:** Listens for 29-byte BLE Manufacturer Specific Data payloads matching Company ID `0x3027` without initiating connections.
 * **Compact Binary Decoding:** Unpacks a tightly packed 27-byte telemetry struct (`=9siiHHBHhB`) containing callsign, GPS coordinates, altitude, speed, heading, timestamp, and vertical/horizontal velocities.
 * **Multi-Sonde Deduplication:** Tracks up to 8 concurrent radiosondes in memory using an LRU-style cache so repeated advertisements of the same telemetry frame are filtered out.
-* **Unit Conversion:** Automatically converts incoming metric telemetry to imperial units (feet and ft/min) for Serial Monitor output.
+* **High-Altitude Unit Conversion:** Safely converts metric telemetry to imperial units (`feet` and `ft/min`) using 32-bit integers to support balloon altitudes exceeding 100,000 feet without overflow.
 
 ---
 
@@ -23,11 +23,11 @@ The receiver expects a **29-byte** Manufacturer Data payload consisting of a 2-b
 | `callsign` | `char[9]` | 9 B | `9s` | Up to 8 characters + null terminator |
 | `latitude` | `int32_t` | 4 B | `i` | Degrees × 1,000,000 |
 | `longitude` | `int32_t` | 4 B | `i` | Degrees × 1,000,000 |
-| `altitude` | `uint16_t` | 2 B | `H` | Altitude in meters (`0–65535`), converted to feet |
+| `altitude` | `uint16_t` | 2 B | `H` | Altitude in meters (`0–65535 m`, up to `215,009 ft`) |
 | `speed` | `uint16_t` | 2 B | `H` | Speed × 100 |
 | `heading` | `uint8_t` | 1 B | `B` | Heading mapped `0–255` → `0–360°` |
 | `sec_of_day`| `uint16_t` | 2 B | `H` | Seconds since midnight (`0–86399`), formatted as `HH:MM:SS` |
-| `vel_v` | `int16_t` | 2 B | `h` | Vertical velocity × 100 (m/s), converted to `ft/min` |
+| `vel_v` | `int16_t` | 2 B | `h` | Vertical velocity × 100 (`m/s`), converted to `ft/min` |
 | `vel_h` | `uint8_t` | 1 B | `B` | Horizontal velocity × 2 (`0.5 m/s` steps), converted to `ft/min` |
 
 ---
@@ -52,7 +52,7 @@ The receiver expects a **29-byte** Manufacturer Data payload consisting of a 2-b
 ```text
 Initializing ESP32-S3 BLE Telemetry Receiver (Deduplicated)...
 Scanning for new 0x3027 telemetry frames...
-RX [S1234567 @ 14:22:05] (RSSI: -68 dBm) -> Lat: 43.615021, Lon: -116.202316, Alt: 12450ft, Spd: 18.42, Hdg: 142.0°, VelV: -984.25 ft/min, VelH: 3641.7 ft/min
+RX [S1234567 @ 14:22:05] (RSSI: -68 dBm) -> Lat: 43.615021, Lon: -116.202316, Alt: 102450 ft, Spd: 18.42, Hdg: 142.0°, VelV: -984.25 ft/min, VelH: 3641.7 ft/min
 ```
 
 ---
@@ -61,4 +61,4 @@ RX [S1234567 @ 14:22:05] (RSSI: -68 dBm) -> Lat: 43.615021, Lon: -116.202316, Al
 
 * **Tracked Sonde Limit:** Adjust `MAX_TRACKED_SONDES` (default: `8`) to increase or decrease the number of simultaneous callsigns cached for deduplication.
 * **Scan Window:** The scan interval is set to `100 ms` with a `99 ms` window (`setActiveScan(false)`) for near-continuous passive listening.
-* **Data Overflow Note:** Because `altitude` is stored as a `uint16_t` before multiplying by `3.28084`, altitudes above ~19,975 meters (~65,535 feet) will overflow a 16-bit integer unless cast to `uint32_t` prior to unit conversion.
+
