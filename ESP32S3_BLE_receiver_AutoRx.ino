@@ -3,6 +3,20 @@
 #include <BLEAdvertisedDevice.h>
 
 // ==========================================
+// 0. RGB LED Configuration
+// ==========================================
+// Note: Most ESP32-S3 DevKits define RGB_BUILTIN (usually GPIO 48 or 38).
+// If your board uses a different pin or fails to compile, uncomment and set the pin manually:
+// #define RGB_BUILTIN 48
+
+const unsigned long LED_FLASH_DURATION_MS = 120; // Brief, clean flash duration
+const uint8_t LED_BLUE_BRIGHTNESS = 25;          // Soft blue (0–255; 25 is ~10% brightness)
+
+volatile bool triggerBlueFlash = false;
+unsigned long ledOffTimeMs = 0;
+bool ledIsOn = false;
+
+// ==========================================
 // 1. 27-Byte Tight-Packed Struct (=9siiHHBHhB)
 // ==========================================
 #pragma pack(push, 1)
@@ -119,10 +133,13 @@ class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
       return;
     }
 
+    // Flag the main loop to flash the built-in RGB LED
+    triggerBlueFlash = true;
+
     // Reverse the scaling math
     double lat = pkt.latitude / 1000000.0;
     double lon = pkt.longitude / 1000000.0;
-    uint32_t alt = pkt.altitude; // Change from uint16_t to uint32_t
+    uint32_t alt = pkt.altitude;
     double speed = pkt.speed / 100.0;
     double heading = (pkt.heading * 360.0) / 256.0;
     double velV = pkt.vel_v / 100.0;
@@ -132,13 +149,13 @@ class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     uint8_t mm = (pkt.sec_of_day % 3600) / 60;
     uint8_t ss = pkt.sec_of_day % 60;
 
-    alt = (uint32_t)(3.28084 * alt); // Now safely holds up to 215,009 ft
-    velV = 196.85 * velV;
-    velH = 196.85 * velH;
+    alt = (uint32_t)(3.28084 * alt); // convert altitude to feet (32-bit safe >100k ft)
+    velV = 196.85 * velV;            // convert velV to ft/min
+    velH = 196.85 * velH;            // convert velH to ft/min
 
     Serial.printf(
       "RX [%s @ %02u:%02u:%02u] (RSSI: %d dBm) -> "
-      "Lat: %.6f, Lon: %.6f, Alt: %lu ft, Spd: %.2f, Hdg: %.1f°, VelV: %.2f ft/min, VelH: %.1f ft/min\n", // Change %u to %lu for uint32_t
+      "Lat: %.6f, Lon: %.6f, Alt: %lu ft, Spd: %.2f, Hdg: %.1f°, VelV: %.2f ft/min, VelH: %.1f ft/min\n",
       pkt.callsign,
       hh, mm, ss,
       advertisedDevice.getRSSI(),
@@ -148,11 +165,37 @@ class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
 };
 
 // ==========================================
-// 4. Main Setup & Loop
+// 4. Non-Blocking LED Handler
+// ==========================================
+void updateLedStatus() {
+#ifdef RGB_BUILTIN
+  unsigned long now = millis();
+
+  if (triggerBlueFlash) {
+    triggerBlueFlash = false;
+    rgbLedWrite(RGB_BUILTIN, 0, 0, LED_BLUE_BRIGHTNESS); // R=0, G=0, B=25
+    ledIsOn = true;
+    ledOffTimeMs = now + LED_FLASH_DURATION_MS;
+  }
+
+  if (ledIsOn && (long)(now - ledOffTimeMs) >= 0) {
+    rgbLedWrite(RGB_BUILTIN, 0, 0, 0); // Turn off LED
+    ledIsOn = false;
+  }
+#endif
+}
+
+// ==========================================
+// 5. Main Setup & Loop
 // ==========================================
 void setup() {
   Serial.begin(115200);
   delay(1000);
+
+#ifdef RGB_BUILTIN
+  rgbLedWrite(RGB_BUILTIN, 0, 0, 0); // Ensure RGB LED starts off
+#endif
+
   Serial.println("Initializing ESP32-S3 BLE Telemetry Receiver (Deduplicated)...");
 
   BLEDevice::init("");
@@ -166,6 +209,8 @@ void setup() {
 }
 
 void loop() {
-  pBLEScan->start(5, false);
+  // Run short 100ms scan windows so updateLedStatus() turns off the LED promptly
+  pBLEScan->start(1, false);
   pBLEScan->clearResults();
+  updateLedStatus();
 }
