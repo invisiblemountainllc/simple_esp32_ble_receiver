@@ -3,16 +3,28 @@
 #include <BLEAdvertisedDevice.h>
 
 // ==========================================
-// 0. RGB LED Configuration
+// 0. RGB LED & Slow-Mode Configuration
 // ==========================================
 // Note: Most ESP32-S3 DevKits define RGB_BUILTIN (usually GPIO 48 or 38).
 // If your board uses a different pin or fails to compile, uncomment and set the pin manually:
 // #define RGB_BUILTIN 48
 
-const unsigned long LED_FLASH_DURATION_MS = 120; // Brief, clean flash duration
-const uint8_t LED_BLUE_BRIGHTNESS = 25;          // Soft blue (0–255; 25 is ~10% brightness)
+const unsigned long LED_FLASH_DURATION_MS = 120;   // Brief, clean flash duration
+const unsigned long SLOW_MODE_THRESHOLD_MS = 7000; // Interval >= 7s triggers amber (~10s slow mode)
 
-volatile bool triggerBlueFlash = false;
+// Soft brightness (~10% level)
+const uint8_t LED_BLUE_B = 25;
+const uint8_t LED_AMBER_R = 25;
+const uint8_t LED_AMBER_G = 10;
+
+enum FlashColor {
+  FLASH_NONE = 0,
+  FLASH_BLUE,
+  FLASH_AMBER
+};
+
+volatile FlashColor pendingFlash = FLASH_NONE;
+unsigned long lastPacketRxMs = 0;
 unsigned long ledOffTimeMs = 0;
 bool ledIsOn = false;
 
@@ -133,8 +145,13 @@ class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
       return;
     }
 
+    // Determine whether packet arrived in normal or slow (~10s) broadcast mode
+    unsigned long now = millis();
+    bool isSlowMode = (lastPacketRxMs != 0) && ((now - lastPacketRxMs) >= SLOW_MODE_THRESHOLD_MS);
+    lastPacketRxMs = now;
+
     // Flag the main loop to flash the built-in RGB LED
-    triggerBlueFlash = true;
+    pendingFlash = isSlowMode ? FLASH_AMBER : FLASH_BLUE;
 
     // Reverse the scaling math
     double lat = pkt.latitude / 1000000.0;
@@ -154,10 +171,11 @@ class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     velH = 196.85 * velH;            // convert velH to ft/min
 
     Serial.printf(
-      "RX [%s @ %02u:%02u:%02u] (RSSI: %d dBm) -> "
+      "RX [%s @ %02u:%02u:%02u]%s (RSSI: %d dBm) -> "
       "Lat: %.6f, Lon: %.6f, Alt: %lu ft, Spd: %.2f, Hdg: %.1f°, VelV: %.2f ft/min, VelH: %.1f ft/min\n",
       pkt.callsign,
       hh, mm, ss,
+      isSlowMode ? " [SLOW]" : "",
       advertisedDevice.getRSSI(),
       lat, lon, (unsigned long)alt, speed, heading, velV, velH
     );
@@ -171,9 +189,16 @@ void updateLedStatus() {
 #ifdef RGB_BUILTIN
   unsigned long now = millis();
 
-  if (triggerBlueFlash) {
-    triggerBlueFlash = false;
-    rgbLedWrite(RGB_BUILTIN, 0, 0, LED_BLUE_BRIGHTNESS); // R=0, G=0, B=25
+  if (pendingFlash != FLASH_NONE) {
+    FlashColor color = pendingFlash;
+    pendingFlash = FLASH_NONE;
+
+    if (color == FLASH_AMBER) {
+      rgbLedWrite(RGB_BUILTIN, LED_AMBER_R, LED_AMBER_G, 0); // Amber
+    } else {
+      rgbLedWrite(RGB_BUILTIN, 0, 0, LED_BLUE_B);            // Blue
+    }
+
     ledIsOn = true;
     ledOffTimeMs = now + LED_FLASH_DURATION_MS;
   }
@@ -188,12 +213,16 @@ void updateLedStatus() {
 // ==========================================
 // 5. Main Setup & Loop
 // ==========================================
+unsigned long lastClearMs = 0;
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
 
 #ifdef RGB_BUILTIN
   rgbLedWrite(RGB_BUILTIN, 0, 0, 0); // Ensure RGB LED starts off
+#else
+  Serial.println("WARNING: RGB_BUILTIN is not defined for this board!");
 #endif
 
   Serial.println("Initializing ESP32-S3 BLE Telemetry Receiver (Deduplicated)...");
@@ -209,8 +238,13 @@ void setup() {
 }
 
 void loop() {
-  // Run short 100ms scan windows so updateLedStatus() turns off the LED promptly
+  // Run a non-blocking scan pass (or 1s scan) so loop() continues executing
   pBLEScan->start(1, false);
-  pBLEScan->clearResults();
   updateLedStatus();
+
+  unsigned long now = millis();
+  if (now - lastClearMs >= 5000) {
+    lastClearMs = now;
+    pBLEScan->clearResults();
+  }
 }
