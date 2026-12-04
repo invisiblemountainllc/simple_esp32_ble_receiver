@@ -41,22 +41,25 @@ struct SondeHistory {
 // ==========================================
 // 1. RGB LED & Timing Configuration
 // ==========================================
-const unsigned long LED_FLASH_DURATION_MS   = 200;   // Crisp 200ms flash
-const unsigned long SLOW_MODE_THRESHOLD_MS  = 7000;  // Interval >= 7s triggers amber
-const unsigned long PACKET_LOSS_TIMEOUT_MS  = 60000; // 60s without any packet triggers red
-const unsigned long RED_FLASH_INTERVAL_MS   = 2000;  // Flash red every 2s when signal lost
+const unsigned long LED_FLASH_DURATION_MS     = 200;     // Crisp 200ms flash
+const unsigned long SLOW_MODE_THRESHOLD_MS    = 7000;    // Interval >= 7s triggers amber
+const unsigned long PACKET_LOSS_TIMEOUT_MS    = 60000;   // 60s without any packet triggers red
+const unsigned long RED_FLASH_INTERVAL_MS     = 2000;    // Flash red every 2s when signal lost
+const unsigned long RED_ALERT_MAX_DURATION_MS = 3600000; // Stop red flashing after 1 hour (60 * 60 * 1000 ms)
 
 // Brightness Levels (0-255)
-const uint8_t LED_BLUE_B  = 35;
-const uint8_t LED_AMBER_R = 55;
-const uint8_t LED_AMBER_G = 22;
-const uint8_t LED_RED_R   = 55;
+const uint8_t LED_BLUE_B  = 3;
+const uint8_t LED_AMBER_R = 3;
+const uint8_t LED_AMBER_G = 2;
+const uint8_t LED_RED_R   = 3;
 
 volatile FlashColor pendingFlash = FLASH_NONE;
 volatile unsigned long lastAnyPacketRxMs = 0;
 
 unsigned long lastRedFlashMs = 0;
+unsigned long redAlertStartMs = 0;
 bool packetLossActive = false;
+bool redAlertExpired = false;
 
 const uint16_t TARGET_COMPANY_ID = 0x3027;
 BLEScan* pBLEScan = nullptr;
@@ -214,6 +217,7 @@ void updateLedStatus() {
     FlashColor color = pendingFlash;
     pendingFlash = FLASH_NONE;
     packetLossActive = false;
+    redAlertExpired = false;
     triggerCrispFlash(color);
     return;
   }
@@ -222,15 +226,24 @@ void updateLedStatus() {
   if ((now - lastAnyPacketRxMs) >= PACKET_LOSS_TIMEOUT_MS) {
     if (!packetLossActive) {
       packetLossActive = true;
+      redAlertExpired = false;
+      redAlertStartMs = now;
       Serial.println("WARNING: No 0x3027 BLE packets received for 60s (Signal Lost).");
     }
 
-    if ((now - lastRedFlashMs) >= RED_FLASH_INTERVAL_MS) {
-      lastRedFlashMs = now;
-      triggerCrispFlash(FLASH_RED);
+    // Check if the 1-hour red flash limit has been reached
+    if (!redAlertExpired) {
+      if ((now - redAlertStartMs) >= RED_ALERT_MAX_DURATION_MS) {
+        redAlertExpired = true;
+        Serial.println("INFO: Red alert timed out after 1 hour. LED off until next 0x3027 packet.");
+      } else if ((now - lastRedFlashMs) >= RED_FLASH_INTERVAL_MS) {
+        lastRedFlashMs = now;
+        triggerCrispFlash(FLASH_RED);
+      }
     }
   } else if (packetLossActive) {
     packetLossActive = false;
+    redAlertExpired = false;
     Serial.println("INFO: 0x3027 BLE packet stream resumed.");
   }
 }
@@ -240,7 +253,7 @@ void updateLedStatus() {
 // ==========================================
 void setup() {
   Serial.begin(115200);
-  delay(1000);
+  delay(2000);
 
 #ifdef RGB_BUILTIN
   // Startup test: Blue -> Amber -> Red
