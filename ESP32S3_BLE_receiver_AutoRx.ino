@@ -3,56 +3,31 @@
 #include <BLEAdvertisedDevice.h>
 
 // ==========================================
-// 0. RGB LED & Slow-Mode Configuration
+// 0. Core Types & Structs (Top of file for Arduino IDE)
 // ==========================================
-// Note: Most ESP32-S3 DevKits define RGB_BUILTIN (usually GPIO 48 or 38).
-// If your board uses a different pin or fails to compile, uncomment and set the pin manually:
-// #define RGB_BUILTIN 48
-
-const unsigned long LED_FLASH_DURATION_MS = 120;   // Brief, clean flash duration
-const unsigned long SLOW_MODE_THRESHOLD_MS = 7000; // Interval >= 7s triggers amber (~10s slow mode)
-
-// Soft brightness (~10% level)
-const uint8_t LED_BLUE_B = 25;
-const uint8_t LED_AMBER_R = 25;
-const uint8_t LED_AMBER_G = 10;
-
 enum FlashColor {
   FLASH_NONE = 0,
   FLASH_BLUE,
-  FLASH_AMBER
+  FLASH_AMBER,
+  FLASH_RED
 };
 
-volatile FlashColor pendingFlash = FLASH_NONE;
-unsigned long lastPacketRxMs = 0;
-unsigned long ledOffTimeMs = 0;
-bool ledIsOn = false;
-
-// ==========================================
-// 1. 27-Byte Tight-Packed Struct (=9siiHHBHhB)
-// ==========================================
 #pragma pack(push, 1)
 struct TelemetryPacket {
-  char callsign[9];      // 9s : callsign (up to 8 chars + null terminator)
-  int32_t latitude;      // i  : latitude * 1,000,000
-  int32_t longitude;     // i  : longitude * 1,000,000
-  uint16_t altitude;     // H  : altitude in meters (0 to 65535)
-  uint16_t speed;        // H  : speed * 100
-  uint8_t heading;       // B  : heading scaled 0-255
-  uint16_t sec_of_day;   // H  : seconds since midnight (0 to 86399)
-  int16_t vel_v;         // h  : vel_v * 100 in cm/s
-  uint8_t vel_h;         // B  : vel_h * 2 in 0.5 m/s steps
+  char callsign[9];
+  int32_t latitude;
+  int32_t longitude;
+  uint16_t altitude;
+  uint16_t speed;
+  uint8_t heading;
+  uint16_t sec_of_day;
+  int16_t vel_v;
+  uint8_t vel_h;
 };
 #pragma pack(pop)
 
 static_assert(sizeof(TelemetryPacket) == 27, "TelemetryPacket must be exactly 27 bytes!");
 
-const uint16_t TARGET_COMPANY_ID = 0x3027;
-BLEScan* pBLEScan = nullptr;
-
-// ==========================================
-// 2. Deduplication State Tracking
-// ==========================================
 struct SondeHistory {
   bool active = false;
   char callsign[9] = {0};
@@ -60,35 +35,70 @@ struct SondeHistory {
   int32_t last_latitude = 0;
   int32_t last_longitude = 0;
   unsigned long last_seen_ms = 0;
+  unsigned long last_unique_rx_ms = 0;
 };
+
+// ==========================================
+// 1. RGB LED & Timing Configuration
+// ==========================================
+const unsigned long LED_FLASH_DURATION_MS   = 200;   // Crisp 200ms flash
+const unsigned long SLOW_MODE_THRESHOLD_MS  = 7000;  // Interval >= 7s triggers amber
+const unsigned long PACKET_LOSS_TIMEOUT_MS  = 60000; // 60s without any packet triggers red
+const unsigned long RED_FLASH_INTERVAL_MS   = 2000;  // Flash red every 2s when signal lost
+
+// Brightness Levels (0-255)
+const uint8_t LED_BLUE_B  = 35;
+const uint8_t LED_AMBER_R = 55;
+const uint8_t LED_AMBER_G = 22;
+const uint8_t LED_RED_R   = 55;
+
+volatile FlashColor pendingFlash = FLASH_NONE;
+volatile unsigned long lastAnyPacketRxMs = 0;
+
+unsigned long lastRedFlashMs = 0;
+bool packetLossActive = false;
+
+const uint16_t TARGET_COMPANY_ID = 0x3027;
+BLEScan* pBLEScan = nullptr;
 
 const size_t MAX_TRACKED_SONDES = 8;
 SondeHistory history[MAX_TRACKED_SONDES];
 
-bool isDuplicatePacket(const TelemetryPacket& pkt) {
+// ==========================================
+// 2. Deduplication & Per-Sonde Interval Tracking
+// ==========================================
+// Returns: 0 = rapid duplicate (ignore), 1 = normal mode (Blue), 2 = slow mode >= 7s (Amber)
+int evaluatePacket(const TelemetryPacket& pkt, unsigned long& outIntervalMs, bool& outIsRepeatPayload) {
   unsigned long now = millis();
   int emptySlot = -1;
   int oldestSlot = 0;
+  outIntervalMs = 0;
+  outIsRepeatPayload = false;
 
   for (size_t i = 0; i < MAX_TRACKED_SONDES; i++) {
     if (history[i].active) {
-      // Match by callsign
       if (strncmp(history[i].callsign, pkt.callsign, 9) == 0) {
         bool sameData = (history[i].last_sec_of_day == pkt.sec_of_day) &&
                         (history[i].last_latitude == pkt.latitude) &&
                         (history[i].last_longitude == pkt.longitude);
 
         history[i].last_seen_ms = now;
+        outIntervalMs = now - history[i].last_unique_rx_ms;
+        bool isSlow = (outIntervalMs >= SLOW_MODE_THRESHOLD_MS);
 
-        if (sameData) {
-          return true; // Duplicate broadcast—ignore
+        // Ignore rapid burst duplicates (< 7s) with identical payload,
+        // but ALLOW >= 7s slow-mode packets even if the payload repeated!
+        if (sameData && !isSlow) {
+          return 0;
         }
 
-        // New telemetry frame for this sonde—update cache and allow print
+        outIsRepeatPayload = sameData;
         history[i].last_sec_of_day = pkt.sec_of_day;
         history[i].last_latitude = pkt.latitude;
         history[i].last_longitude = pkt.longitude;
-        return false;
+        history[i].last_unique_rx_ms = now;
+
+        return isSlow ? 2 : 1;
       }
 
       if (history[i].last_seen_ms < history[oldestSlot].last_seen_ms) {
@@ -99,7 +109,8 @@ bool isDuplicatePacket(const TelemetryPacket& pkt) {
     }
   }
 
-  // New callsign not seen yet: store in an empty slot (or overwrite the oldest)
+  // First sighting of this callsign after boot:
+  // If we waited >= 7s since boot to hear it, treat as slow mode (Amber); otherwise Blue.
   int slot = (emptySlot != -1) ? emptySlot : oldestSlot;
   history[slot].active = true;
   strncpy(history[slot].callsign, pkt.callsign, 9);
@@ -107,12 +118,13 @@ bool isDuplicatePacket(const TelemetryPacket& pkt) {
   history[slot].last_latitude = pkt.latitude;
   history[slot].last_longitude = pkt.longitude;
   history[slot].last_seen_ms = now;
+  history[slot].last_unique_rx_ms = now;
 
-  return false;
+  return (now >= SLOW_MODE_THRESHOLD_MS) ? 2 : 1;
 }
 
 // ==========================================
-// 3. Scan Callback to Parse Incoming Packets
+// 3. Scan Callback
 // ==========================================
 class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice advertisedDevice) override {
@@ -121,61 +133,53 @@ class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
     }
 
     String mfgData = advertisedDevice.getManufacturerData();
-
-    // Must be exactly 29 bytes: 2 bytes Company ID + 27 bytes TelemetryPacket
     if (mfgData.length() != (2 + sizeof(TelemetryPacket))) {
       return;
     }
 
     const uint8_t* raw = (const uint8_t*)mfgData.c_str();
-
-    // Verify Little-Endian Company ID (0x27, 0x30 -> 0x3027)
     uint16_t companyId = (uint16_t)raw[0] | ((uint16_t)raw[1] << 8);
     if (companyId != TARGET_COMPANY_ID) {
       return;
     }
 
-    // Copy the 27-byte payload starting at byte index 2
+    // Reset 60s packet-loss timer on ANY valid 0x3027 packet
+    lastAnyPacketRxMs = millis();
+
     TelemetryPacket pkt;
     memcpy(&pkt, &raw[2], sizeof(TelemetryPacket));
-    pkt.callsign[8] = '\0'; // Guarantee null termination
+    pkt.callsign[8] = '\0';
 
-    // Skip if we already printed this exact telemetry frame
-    if (isDuplicatePacket(pkt)) {
+    unsigned long intervalMs = 0;
+    bool isRepeatPayload = false;
+    int status = evaluatePacket(pkt, intervalMs, isRepeatPayload);
+    if (status == 0) {
       return;
     }
 
-    // Determine whether packet arrived in normal or slow (~10s) broadcast mode
-    unsigned long now = millis();
-    bool isSlowMode = (lastPacketRxMs != 0) && ((now - lastPacketRxMs) >= SLOW_MODE_THRESHOLD_MS);
-    lastPacketRxMs = now;
-
-    // Flag the main loop to flash the built-in RGB LED
+    bool isSlowMode = (status == 2);
     pendingFlash = isSlowMode ? FLASH_AMBER : FLASH_BLUE;
 
-    // Reverse the scaling math
     double lat = pkt.latitude / 1000000.0;
     double lon = pkt.longitude / 1000000.0;
-    uint32_t alt = pkt.altitude;
+    uint32_t alt = (uint32_t)(3.28084 * pkt.altitude);
     double speed = pkt.speed / 100.0;
     double heading = (pkt.heading * 360.0) / 256.0;
-    double velV = pkt.vel_v / 100.0;
-    double velH = pkt.vel_h / 2.0;
+    double velV = 196.85 * (pkt.vel_v / 100.0);
+    double velH = 196.85 * (pkt.vel_h / 2.0);
 
     uint8_t hh = pkt.sec_of_day / 3600;
     uint8_t mm = (pkt.sec_of_day % 3600) / 60;
     uint8_t ss = pkt.sec_of_day % 60;
 
-    alt = (uint32_t)(3.28084 * alt); // convert altitude to feet (32-bit safe >100k ft)
-    velV = 196.85 * velV;            // convert velV to ft/min
-    velH = 196.85 * velH;            // convert velH to ft/min
-
     Serial.printf(
-      "RX [%s @ %02u:%02u:%02u]%s (RSSI: %d dBm) -> "
+      "RX [%s @ %02u:%02u:%02u]%s%s (dt: %lu ms, RSSI: %d dBm) -> "
       "Lat: %.6f, Lon: %.6f, Alt: %lu ft, Spd: %.2f, Hdg: %.1f°, VelV: %.2f ft/min, VelH: %.1f ft/min\n",
       pkt.callsign,
       hh, mm, ss,
       isSlowMode ? " [SLOW]" : "",
+      isRepeatPayload ? " [CACHED]" : "",
+      intervalMs,
       advertisedDevice.getRSSI(),
       lat, lon, (unsigned long)alt, speed, heading, velV, velH
     );
@@ -183,49 +187,73 @@ class TelemetryScanCallbacks : public BLEAdvertisedDeviceCallbacks {
 };
 
 // ==========================================
-// 4. Non-Blocking LED Handler
+// 4. Crisp LED Pulse Helper (Runs on loopTask)
 // ==========================================
-void updateLedStatus() {
+void triggerCrispFlash(FlashColor color) {
 #ifdef RGB_BUILTIN
+  if (color == FLASH_AMBER) {
+    rgbLedWrite(RGB_BUILTIN, LED_AMBER_R, LED_AMBER_G, 0);
+  } else if (color == FLASH_RED) {
+    rgbLedWrite(RGB_BUILTIN, LED_RED_R, 0, 0);
+  } else if (color == FLASH_BLUE) {
+    rgbLedWrite(RGB_BUILTIN, 0, 0, LED_BLUE_B);
+  } else {
+    return;
+  }
+
+  delay(LED_FLASH_DURATION_MS);
+  rgbLedWrite(RGB_BUILTIN, 0, 0, 0);
+#endif
+}
+
+void updateLedStatus() {
   unsigned long now = millis();
 
+  // 1. If a telemetry packet arrived during the last scan window, flash immediately
   if (pendingFlash != FLASH_NONE) {
     FlashColor color = pendingFlash;
     pendingFlash = FLASH_NONE;
+    packetLossActive = false;
+    triggerCrispFlash(color);
+    return;
+  }
 
-    if (color == FLASH_AMBER) {
-      rgbLedWrite(RGB_BUILTIN, LED_AMBER_R, LED_AMBER_G, 0); // Amber
-    } else {
-      rgbLedWrite(RGB_BUILTIN, 0, 0, LED_BLUE_B);            // Blue
+  // 2. Check 60s packet-loss timeout
+  if ((now - lastAnyPacketRxMs) >= PACKET_LOSS_TIMEOUT_MS) {
+    if (!packetLossActive) {
+      packetLossActive = true;
+      Serial.println("WARNING: No 0x3027 BLE packets received for 60s (Signal Lost).");
     }
 
-    ledIsOn = true;
-    ledOffTimeMs = now + LED_FLASH_DURATION_MS;
+    if ((now - lastRedFlashMs) >= RED_FLASH_INTERVAL_MS) {
+      lastRedFlashMs = now;
+      triggerCrispFlash(FLASH_RED);
+    }
+  } else if (packetLossActive) {
+    packetLossActive = false;
+    Serial.println("INFO: 0x3027 BLE packet stream resumed.");
   }
-
-  if (ledIsOn && (long)(now - ledOffTimeMs) >= 0) {
-    rgbLedWrite(RGB_BUILTIN, 0, 0, 0); // Turn off LED
-    ledIsOn = false;
-  }
-#endif
 }
 
 // ==========================================
 // 5. Main Setup & Loop
 // ==========================================
-unsigned long lastClearMs = 0;
-
 void setup() {
   Serial.begin(115200);
   delay(1000);
 
 #ifdef RGB_BUILTIN
-  rgbLedWrite(RGB_BUILTIN, 0, 0, 0); // Ensure RGB LED starts off
-#else
-  Serial.println("WARNING: RGB_BUILTIN is not defined for this board!");
+  // Startup test: Blue -> Amber -> Red
+  rgbLedWrite(RGB_BUILTIN, 0, 0, LED_BLUE_B);
+  delay(250);
+  rgbLedWrite(RGB_BUILTIN, LED_AMBER_R, LED_AMBER_G, 0);
+  delay(250);
+  rgbLedWrite(RGB_BUILTIN, LED_RED_R, 0, 0);
+  delay(250);
+  rgbLedWrite(RGB_BUILTIN, 0, 0, 0);
 #endif
 
-  Serial.println("Initializing ESP32-S3 BLE Telemetry Receiver (Deduplicated)...");
+  Serial.println("Initializing ESP32-S3 BLE Telemetry Receiver...");
 
   BLEDevice::init("");
   pBLEScan = BLEDevice::getScan();
@@ -234,17 +262,14 @@ void setup() {
   pBLEScan->setInterval(100);
   pBLEScan->setWindow(99);
 
-  Serial.println("Scanning for new 0x3027 telemetry frames...");
+  lastAnyPacketRxMs = millis();
+
+  Serial.println("Scanning continuously for 0x3027 telemetry frames...");
 }
 
 void loop() {
-  // Run a non-blocking scan pass (or 1s scan) so loop() continues executing
+  // Scan for 1s, immediately flash if a packet arrived, and clear results every cycle
   pBLEScan->start(1, false);
   updateLedStatus();
-
-  unsigned long now = millis();
-  if (now - lastClearMs >= 5000) {
-    lastClearMs = now;
-    pBLEScan->clearResults();
-  }
+  pBLEScan->clearResults();
 }
