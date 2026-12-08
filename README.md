@@ -1,6 +1,6 @@
 # ESP32-S3 BLE Telemetry Receiver
 
-An Arduino sketch for the ESP32-S3-DevKitC that passively scans for Bluetooth Low Energy (BLE) manufacturer-specific telemetry packets (`Company ID: 0x3027`), decodes position and velocity data for up to 8 concurrent radiosondes/trackers, prints formatted telemetry to Serial, and provides visual status feedback via the onboard RGB LED.
+An Arduino sketch for the ESP32-S3-DevKitC that passively scans for Bluetooth Low Energy (BLE) manufacturer-specific telemetry packets (`Company ID: 0x3027`), decodes position and velocity data for up to 8 concurrent radiosondes/trackers, prints formatted telemetry to Serial, and provides visual status feedback via the onboard RGB LED. Questions or comments? [Email me](mailto:gregg@invisiblemountainllc.com)
 
 ---
 
