@@ -100,4 +100,9 @@ const uint8_t LED_RED_R   = 3;
 const uint16_t TARGET_COMPANY_ID  = 0x3027;
 const size_t   MAX_TRACKED_SONDES = 8;
 ```
+---
+
+## License
+
+This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.
 
